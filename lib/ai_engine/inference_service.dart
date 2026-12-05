@@ -1,27 +1,21 @@
 import 'dart:typed_data';
 
+typedef TokenCallback = void Function(String token);
+
 abstract interface class InferenceService {
-  String get name;
   Future<InferenceAnswer> answer(
     String question, {
     required bool deepThink,
-    required List<String> localContext,
-  });
-  Future<String> extract(String text);
-  Future<String> extractMedia({
-    required String mediaType,
-    required Uint8List bytes,
+    String? mediaType,
+    Uint8List? mediaBytes,
+    TokenCallback? onToken,
+    TokenCallback? onThinking,
   });
 }
 
 class InferenceAnswer {
-  const InferenceAnswer({
-    required this.text,
-    this.citedArtifactIds = const [],
-    this.toolCalls = const [],
-  });
+  const InferenceAnswer({required this.text, this.thinking = ''});
 
   final String text;
-  final List<String> citedArtifactIds;
-  final List<String> toolCalls;
+  final String thinking;
 }

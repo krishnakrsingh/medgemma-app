@@ -4,8 +4,6 @@ import 'package:flutter_edge_ai/flutter_edge_ai.dart';
 import 'package:flutter_edge_ai_litertlm/flutter_edge_ai_litertlm.dart';
 
 import '../core/device_readiness.dart';
-import '../data/vault_database.dart';
-import 'clinical_agent_tools.dart';
 import 'inference_service.dart';
 
 Future<void> initializeMedGemmaRuntime() => FlutterEdgeAi.initialize(
@@ -13,10 +11,12 @@ Future<void> initializeMedGemmaRuntime() => FlutterEdgeAi.initialize(
 );
 
 class MedGemmaLiteRtService implements InferenceService {
-  MedGemmaLiteRtService(this.modelPath, this.database);
+  MedGemmaLiteRtService(this.modelPath);
 
   final String modelPath;
-  final VaultDatabase database;
+  InferenceModel? _model;
+  Duration? loadTime;
+  String get backend => _model?.activeBackend?.name.toUpperCase() ?? 'UNKNOWN';
 
   static final Map<String, Future<void>> _installations = {};
 
@@ -28,141 +28,88 @@ class MedGemmaLiteRtService implements InferenceService {
     ).fromFile(modelPath).install(),
   );
 
-  @override
-  String get name => 'MedGemma 2 · on device';
+  Future<void> load() async {
+    if (_model != null) return;
+    final watch = Stopwatch()..start();
+    await _checkDeviceReadiness();
+    await _ensureInstalled();
+    try {
+      _model = await _activeModel();
+    } catch (acceleratorError) {
+      try {
+        _model = await _activeModel(backend: PreferredBackend.cpu);
+      } catch (cpuError) {
+        Error.throwWithStackTrace(
+          StateError('Accelerator load failed: $acceleratorError; CPU fallback failed: $cpuError'),
+          StackTrace.current,
+        );
+      }
+    }
+    final warmup = await _model!.openChat(
+      enableThinking: false,
+      maxOutputTokens: 8,
+      modelType: ModelType.gemma4,
+      supportImage: true,
+      supportAudio: true,
+    );
+    await warmup.close();
+    watch.stop();
+    loadTime = watch.elapsed;
+  }
 
   @override
   Future<InferenceAnswer> answer(
     String question, {
     required bool deepThink,
-    required List<String> localContext,
+    String? mediaType,
+    Uint8List? mediaBytes,
+    TokenCallback? onToken,
+    TokenCallback? onThinking,
   }) async {
-    await _checkDeviceReadiness();
-    await _ensureInstalled();
-    final model = await _activeModel();
-    final tools = ClinicalAgentTools(database);
-    final chat = await model.openChat(
+    await load();
+    final chat = await _model!.openChat(
       enableThinking: deepThink,
       maxOutputTokens: deepThink ? 1536 : 768,
       modelType: ModelType.gemma4,
-      tools: ClinicalAgentTools.definitions,
-      supportsFunctionCalls: true,
       supportImage: true,
       supportAudio: true,
       systemInstruction:
-          'You organize personal health records for a doctor visit. Use only the supplied local records and tools. Search records before answering questions about a patient. Never diagnose, prescribe, invent record facts, or claim medical certainty. Cite source titles and dates returned by search_clinical_records. Clinical calculations must use the corresponding calculation tool. If records do not answer a question, say so. End with a concise answer.',
+          'You are MedGemma, a local assistant for health questions. Give clear, careful, evidence-aware answers. Do not claim to diagnose or prescribe. When discussing symptoms or results, encourage professional medical care when appropriate. State uncertainty. Keep the answer concise and useful.',
     );
-    final citedIds = <String>{};
-    final toolCalls = <String>[];
+    final text = StringBuffer();
+    final thinking = StringBuffer();
     try {
       await chat.addQueryChunk(
-        Message.text(
-          text:
-              '''LOCAL RECORD INDEX:
-${localContext.join('\n')}
-
-QUESTION: $question''',
+        Message(
+          text: question,
           isUser: true,
+          images: mediaType == 'IMAGE' && mediaBytes != null
+              ? [mediaBytes]
+              : const [],
+          audioBytes: mediaType == 'AUDIO' ? mediaBytes : null,
         ),
       );
-      final response = StringBuffer();
-      await for (final chunk in chat.generateChatResponseWithTools(
-        maxToolTurns: 6,
-        onToolCall: (call) async {
-          final result = await tools.execute(call);
-          toolCalls.add(call.name);
-          final rows = result['records'];
-          if (rows is List<Object?>) {
-            for (final row in rows) {
-              if (row is Map<String, Object?> &&
-                  row['source_artifact_id'] is String) {
-                citedIds.add(row['source_artifact_id']! as String);
-              }
+      await for (final response in chat.generateChatResponseAsync()) {
+        switch (response) {
+          case TextResponse(:final token):
+            text.write(token);
+            onToken?.call(token);
+          case ThinkingResponse(:final content):
+            if (deepThink) {
+              thinking.write(content);
+              onThinking?.call(content);
             }
-          }
-          return result;
-        },
-      )) {
-        if (chunk is TextResponse) response.write(chunk.token);
+          case FunctionCallResponse() || ParallelFunctionCallResponse():
+            throw StateError('Unexpected tool call from a tool-free Chat session.');
+        }
       }
-      final text = response.toString().trim();
-      if (text.isEmpty) {
+      final answer = text.toString().trim();
+      if (answer.isEmpty) {
         throw StateError('MedGemma produced no final response. Please retry.');
       }
-      return InferenceAnswer(
-        text: text,
-        citedArtifactIds: citedIds.toList(growable: false),
-        toolCalls: toolCalls,
-      );
+      return InferenceAnswer(text: answer, thinking: thinking.toString());
     } finally {
       await chat.close();
-      await model.close();
-    }
-  }
-
-  @override
-  Future<String> extract(String text) => _generate(
-    '''Extract facts from this user-supplied health note as one JSON object with a FHIR R4 resourceType and description. Do not infer missing clinical values. Text: $text''',
-    deepThink: false,
-  );
-
-  @override
-  Future<String> extractMedia({
-    required String mediaType,
-    required Uint8List bytes,
-  }) => _generate(
-    'Extract supported clinical facts from this attached $mediaType record. Return one valid FHIR R4 resource as JSON only. Include display text, dates, values, units, reference ranges, and interpretation only when visible or audible. Do not infer missing facts.',
-    deepThink: false,
-    mediaType: mediaType,
-    mediaBytes: bytes,
-  );
-
-  Future<String> _generate(
-    String prompt, {
-    required bool deepThink,
-    String? mediaType,
-    Uint8List? mediaBytes,
-  }) async {
-    await _checkDeviceReadiness();
-    await _ensureInstalled();
-    final model = await _activeModel();
-    try {
-      final chat = await model.openChat(
-        enableThinking: deepThink,
-        maxOutputTokens: deepThink ? 1024 : 512,
-        modelType: ModelType.gemma4,
-        supportImage: true,
-        supportAudio: true,
-      );
-      try {
-        final message = switch (mediaType) {
-          'IMAGE' => Message.withImage(
-            text: prompt,
-            imageBytes: mediaBytes!,
-            isUser: true,
-          ),
-          'AUDIO' => Message.withAudio(
-            text: prompt,
-            audioBytes: mediaBytes!,
-            isUser: true,
-          ),
-          _ => Message.text(text: prompt, isUser: true),
-        };
-        await chat.addQueryChunk(message);
-        final response = StringBuffer();
-        await for (final chunk in chat.generateChatResponseAsync()) {
-          if (chunk is TextResponse) response.write(chunk.token);
-        }
-        final answer = response.toString().trim();
-        if (answer.isEmpty) {
-          throw StateError('MedGemma produced no extraction response.');
-        }
-        return answer;
-      } finally {
-        await chat.close();
-      }
-    } finally {
-      await model.close();
     }
   }
 
@@ -171,20 +118,28 @@ QUESTION: $question''',
     if (memory.totalBytes < DeviceReadiness.minimumTotalBytes ||
         memory.availableBytes < DeviceReadiness.minimumAvailableBytes) {
       throw StateError(
-        'MedGemma is not loaded because available memory is ${_formatGb(memory.availableBytes)} GB; at least ${_formatGb(DeviceReadiness.minimumAvailableBytes)} GB is required. Close other apps and retry.',
+        'MedGemma needs at least ${_formatGb(DeviceReadiness.minimumAvailableBytes)} GB available RAM. The device currently reports ${_formatGb(memory.availableBytes)} GB available.',
       );
     }
   }
 
-  Future<InferenceModel> _activeModel() => FlutterEdgeAi.getActiveModel(
-    maxTokens: 4096,
-    supportAudio: true,
-    supportImage: true,
-    multimodalOrder: const MultimodalOrder(
-      images: MediaPosition.beforeText,
-      audio: MediaPosition.afterText,
-    ),
-  );
+  Future<InferenceModel> _activeModel({PreferredBackend? backend}) =>
+      FlutterEdgeAi.getActiveModel(
+        maxTokens: 4096,
+        preferredBackend: backend,
+        supportAudio: true,
+        supportImage: true,
+        multimodalOrder: const MultimodalOrder(
+          images: MediaPosition.beforeText,
+          audio: MediaPosition.afterText,
+        ),
+      );
+
+  Future<void> dispose() async {
+    final model = _model;
+    _model = null;
+    await model?.close();
+  }
 }
 
 String _formatGb(int bytes) => (bytes / 1024 / 1024 / 1024).toStringAsFixed(1);
